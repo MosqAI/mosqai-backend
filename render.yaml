@@ -6,8 +6,7 @@ services:
     runtime: node
     plan: free
     region: frankfurt
-    # Switch to develop once the backend-foundation PR is merged
-    branch: feature/backend-foundation
+    branch: develop
     buildCommand: npm install -g pnpm@12.6.0 && pnpm install --frozen-lockfile --prod=false && pnpm exec prisma generate && pnpm build
     # Free instances have no pre-deploy step, so migrations run at start (they are idempotent).
     startCommand: npx prisma migrate deploy && node scripts/seed-if-empty.mjs && node dist/main
