@@ -25,7 +25,9 @@
     "db:seed": "prisma db seed",
     "dev:db": "prisma dev --name mosqai",
     "dev:broker": "tsx scripts/dev-broker.ts",
-    "simulate": "tsx scripts/simulate-device.ts"
+    "simulate": "tsx scripts/simulate-device.ts",
+    "device:key": "tsx scripts/device-key.ts",
+    "simulate:camera": "tsx --env-file-if-exists=.env scripts/simulate-camera.ts"
   },
   "dependencies": {
     "@nestjs/common": "^12.0.1",

@@ -13,7 +13,7 @@ import { ENV, type Env } from '../config/env.js';
 import type { DeviceCommand, Prisma } from '../generated/prisma/client.js';
 import { deviceTopic, MqttService } from '../mqtt/mqtt.service.js';
 import { PrismaService } from '../prisma/prisma.module.js';
-import { confirmedStateColumns } from '../telemetry/telemetry.service.js';
+import { confirmedStateColumns, stateChanges } from '../telemetry/telemetry.service.js';
 
 export const COMMAND_TYPES = [
   'SET_POWER',
@@ -175,8 +175,16 @@ export class CommandsService implements OnModuleInit, OnModuleDestroy {
           ? 'REJECTED'
           : 'FAILED';
     const now = new Date();
+    const changes: Prisma.DeviceEventCreateManyInput[] = [];
+    if (ack.actual_state) {
+      const before = await this.prisma.device.findUnique({ where: { id: deviceId } });
+      if (before) changes.push(...stateChanges(before, confirmedStateColumns(ack.actual_state)));
+    }
+    if (!final && status === 'CONFIRMED' && command.type === 'SYNC_SCHEDULE')
+      changes.push({ deviceId, kind: 'SCHEDULE', value: 'SYNCED' });
 
     await this.prisma.$transaction([
+      ...(changes.length ? [this.prisma.deviceEvent.createMany({ data: changes })] : []),
       this.prisma.deviceCommand.update({
         where: { id: command.id },
         data: final

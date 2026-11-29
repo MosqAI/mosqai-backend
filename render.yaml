@@ -32,12 +32,12 @@ services:
       # Phase A traps have no MQTT controller; leave empty
       - key: MQTT_URL
         value: ""
-      - key: SUPABASE_URL
+      # Address of a hosted mosqai-ai container. It has no authentication of its own,
+      # so keep it on a private network. Empty: camera pictures are refused with 503.
+      - key: AI_SERVICE_URL
         sync: false
-      - key: SUPABASE_SECRET_KEY
-        sync: false
-      - key: CLOUDINARY_CLOUD_NAME
-        sync: false
+      # Note: free instances have no persistent disk, so trap photos are lost on
+      # redeploy (the counts stay in the database).
       # Demo account password for the first-boot seed (scripts/seed-if-empty.mjs)
       - key: SEED_PASSWORD
         sync: false

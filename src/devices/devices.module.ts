@@ -16,6 +16,7 @@ import { z } from 'zod';
 import { CurrentUser, Roles, type AuthUser } from '../auth/auth.decorators.js';
 import { ZodPipe } from '../common/zod.pipe.js';
 import type { Area, Device } from '../generated/prisma/client.js';
+import { hashDeviceKey, newDeviceKey } from '../ingest/device-key.js';
 import { PrismaService } from '../prisma/prisma.module.js';
 
 /** Public device shape. Owner identity is deliberately left out (architecture: privacy by default). */
@@ -43,6 +44,9 @@ export const publicDevice = (
   lat: d.lat,
   lng: d.lng,
   firmware: d.firmware,
+  isDemo: d.isDemo,
+  /** Whether a household account holds it; never which one. */
+  householdLinked: d.ownerId !== null,
   confirmedState: {
     mode: d.mode,
     power: d.powerOn,
@@ -89,6 +93,7 @@ export class DevicesService {
     });
     if (!area) throw new BadRequestException('Unknown area');
     const pairingCode = newPairingCode();
+    const deviceKey = newDeviceKey();
     // Next sequential id; the unique primary key makes a concurrent clash fail loudly.
     const ids = await this.prisma.device.findMany({
       where: { id: { startsWith: 'MSQ-' } },
@@ -112,6 +117,7 @@ export class DevicesService {
         // Not reporting yet: offline, battery unknown, never seen.
         status: 'OFFLINE',
         pairingCodeHash: await bcrypt.hash(pairingCode, 10),
+        credentialHash: hashDeviceKey(deviceKey),
         nextMaintenanceAt: new Date(Date.now() + 30 * 86_400_000),
       },
       include: { area: true },
@@ -119,7 +125,19 @@ export class DevicesService {
     await this.prisma.auditLog.create({
       data: { actorId: user.id, action: 'device.register', target: device.id },
     });
-    return { device: publicDevice(device, user), pairingCode };
+    return { device: publicDevice(device, user), pairingCode, deviceKey };
+  }
+
+  /** Replaces the key a camera uses to send pictures; the old one stops working at once. */
+  async issueKey(user: AuthUser, id: string) {
+    const found = await this.prisma.device.findUnique({ where: { id }, select: { id: true } });
+    if (!found) throw new NotFoundException('Device not found');
+    const deviceKey = newDeviceKey();
+    await this.prisma.$transaction([
+      this.prisma.device.update({ where: { id }, data: { credentialHash: hashDeviceKey(deviceKey) } }),
+      this.prisma.auditLog.create({ data: { actorId: user.id, action: 'device.issue-key', target: id } }),
+    ]);
+    return { deviceId: id, deviceKey };
   }
 
   /** Recent days the device synced captures (newest first). */
@@ -159,7 +177,7 @@ class DevicesController {
     return this.devices.list(user);
   }
 
-  /** Registers a new trap. The pairing code is returned once and only its hash is stored. */
+  /** Registers a new trap. The pairing code and device key are returned once; only hashes are stored. */
   @Post()
   @Roles('AUTHORITY_ADMIN', 'ADMIN')
   register(
@@ -168,6 +186,12 @@ class DevicesController {
     body: z.infer<typeof registerDeviceSchema>,
   ) {
     return this.devices.register(user, body);
+  }
+
+  @Post(':id/key')
+  @Roles('AUTHORITY_ADMIN', 'ADMIN')
+  issueKey(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.devices.issueKey(user, id);
   }
 
   @Get(':id')

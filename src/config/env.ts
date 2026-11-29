@@ -38,17 +38,23 @@ const envSchema = z.object({
   DEVICE_HEARTBEAT_TIMEOUT_S: z.coerce.number().int().positive().default(90),
   COMMAND_ACK_TIMEOUT_S: z.coerce.number().int().positive().default(30),
 
-  /** AI service results (Supabase trap_analytics_log). Empty disables the import. */
-  SUPABASE_URL: z.string().default(''),
-  /** Server-side Supabase secret / service_role key. Never send it to a browser. */
-  SUPABASE_SECRET_KEY: z.string().default(''),
-  AI_IMPORT_INTERVAL_S: z.coerce.number().int().positive().default(60),
-  /** Model name recorded with imported results (the AI log doesn't store it). */
-  AI_MODEL_VERSION: z.string().default('mosqai-v1'),
-  /** Camera traps report a frame about hourly; they count as offline after this long without one. */
+  /** mosqai-ai base URL (the Docker container), e.g. http://localhost:8000. Empty: pictures are refused with 503. */
+  AI_SERVICE_URL: z.string().default(''),
+  AI_TIMEOUT_S: z.coerce.number().int().positive().default(60),
+  /** Model name recorded with each result (the AI service does not report one). */
+  AI_MODEL_VERSION: z.string().default('yolito-culiconet-v1'),
+  /** A new mosquito count is accepted once it is the median of this many pictures. 1 disables. */
+  COUNT_SMOOTHING_WINDOW: z.coerce.number().int().min(1).max(15).default(3),
+  /** Fastest rate a camera may send pictures. */
+  INGEST_MIN_INTERVAL_S: z.coerce.number().int().min(0).default(5),
+  /** Camera traps send about hourly; they count as offline after this long without a picture. */
   CAMERA_OFFLINE_AFTER_S: z.coerce.number().int().positive().default(2 * 3600 + 15 * 60),
-  /** Cloudinary account holding the trap photos; used to build image links. */
-  CLOUDINARY_CLOUD_NAME: z.string().default(''),
+  /** Folder for trap photos. */
+  STORAGE_LOCAL_PATH: z.string().default('./storage'),
+  /** This API's public address, used in photo links. Empty: the address the caller used. */
+  PUBLIC_API_URL: z.string().default(''),
+  /** Set by Render; used when PUBLIC_API_URL is empty. */
+  RENDER_EXTERNAL_URL: z.string().default(''),
 });
 
 /** Durations are parsed to seconds. */

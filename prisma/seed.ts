@@ -2,10 +2,15 @@
 // shows from its fixtures, plus 60 days of capture rollups ending yesterday.
 // Wipes existing data. Never run against staging or production.
 import 'dotenv/config';
+import { randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
 import bcrypt from 'bcryptjs';
+import { DISEASES, ensureDiseases } from '../src/health/catalog.js';
+import { classify, isFinished, nextFollowUp } from '../src/health/rules.js';
+import { hashDeviceKey } from '../src/ingest/device-key.js';
 import {
   PrismaClient,
+  type Prisma,
   type DeviceStatus,
   type DeviceType,
   type RiskLevel,
@@ -19,7 +24,7 @@ const prisma = new PrismaClient({
 });
 
 /** Shared dev password, documented in the README. */
-export const DEV_PASSWORD = 'MosqAI-dev-2026';
+export const DEV_PASSWORD = 'mosqai2026';
 
 const SITES: Record<string, { district: string; lat: number; lng: number }> = {
   Gicumbi: { district: 'Gicumbi', lat: -1.5763, lng: 30.0675 },
@@ -107,6 +112,84 @@ function spreadByHour(total: number): number[] {
   });
 }
 
+// Sharing households per area, in AREAS order. The last is deliberately below the privacy threshold.
+const DEMO_HOUSEHOLDS = [48, 44, 40, 30, 22, 26, 42, 18, 16, 12, 10, 3];
+
+/**
+ * Demonstration households. They have no accounts, every row is source DEMO and
+ * the numbers are invented, which is why every screen showing them says so.
+ */
+async function seedDemoHealth(areaIds: string[]) {
+  await ensureDiseases(prisma);
+  const now = Date.now();
+  const households: Prisma.HouseholdCreateManyInput[] = [];
+  const reports: Prisma.HealthReportCreateManyInput[] = [];
+  const checkIns: Prisma.HealthCheckInCreateManyInput[] = [];
+  let n = 0;
+  for (const [a, areaId] of areaIds.entries()) {
+    for (let i = 0; i < DEMO_HOUSEHOLDS[a]; i++) {
+      n++;
+      const id = randomUUID();
+      const joined = new Date(now - (130 + (n % 20)) * DAY);
+      const size = 2 + Math.floor(noise(n) * 6);
+      households.push({
+        id,
+        code: `DEMO-${String(n).padStart(4, '0')}`,
+        areaId,
+        size,
+        source: 'DEMO',
+        storeConsentAt: joined,
+        shareConsentAt: joined,
+        createdAt: joined,
+      });
+      if (noise(n + 11) < 0.65)
+        checkIns.push({
+          householdId: id,
+          anyoneIll: noise(n + 12) < 0.2,
+          createdAt: new Date(now - Math.floor(noise(n + 13) * 25) * DAY - HOUR),
+        });
+      for (let k = 0; k < 2; k++) {
+        const s = n * 3 + k * 1009;
+        if (noise(s) > 0.45) continue;
+        const disease = DISEASES[noise(s + 1) < 0.86 ? 0 : 1 + Math.floor(noise(s + 2) * 3)];
+        const tests = disease.testTypes as string[];
+        const days = disease.followUpDays as number[];
+        const age = Math.floor(noise(s + 3) ** 2 * 120);
+        const reportedAt = new Date(now - age * DAY - HOUR);
+        const r = noise(s + 4);
+        const testStatus = r < 0.4 ? 'NOT_TESTED' : r < 0.5 ? 'AWAITING' : r < 0.85 ? 'POSITIVE' : 'NEGATIVE';
+        const tested = testStatus === 'POSITIVE' || testStatus === 'NEGATIVE';
+        const documented = tested && noise(s + 5) < 0.8;
+        const facts = {
+          basis: tested ? ('TEST' as const) : ('SYMPTOMS' as const),
+          testStatus: testStatus as 'NOT_TESTED' | 'AWAITING' | 'POSITIVE' | 'NEGATIVE',
+          testType: documented ? tests[0] : null,
+          testDate: documented ? new Date(new Date(reportedAt).setUTCHours(0, 0, 0, 0)) : null,
+        };
+        const progress = age > 10 && noise(s + 6) < 0.85 ? ('RECOVERED' as const) : ('OPEN' as const);
+        reports.push({
+          householdId: id,
+          diseaseCode: disease.code,
+          people: Math.min(size, noise(s + 7) < 0.8 ? 1 : 2),
+          symptoms: (disease.content as { symptoms: string[] }).symptoms.slice(0, 2),
+          onsetDate: noise(s + 8) < 0.7 ? new Date(new Date(reportedAt.getTime() - DAY).setUTCHours(0, 0, 0, 0)) : null,
+          visitedCare: testStatus !== 'NOT_TESTED',
+          ...facts,
+          classification: classify(facts, tests),
+          progress,
+          followUpDueAt: isFinished(progress) ? null : nextFollowUp(reportedAt, days, progress, reportedAt),
+          source: 'DEMO',
+          reportedAt,
+        });
+      }
+    }
+  }
+  await prisma.household.createMany({ data: households });
+  await prisma.healthReport.createMany({ data: reports });
+  await prisma.healthCheckIn.createMany({ data: checkIns });
+  console.log(`Seeded ${households.length} demo households, ${reports.length} demo health reports.`);
+}
+
 async function main() {
   // Children first; cascades handle the rest. One statement at a time: the
   // embedded dev database times out on a single large wipe transaction.
@@ -115,9 +198,11 @@ async function main() {
   await prisma.report.deleteMany();
   await prisma.captureDay.deleteMany();
   await prisma.image.deleteMany();
+  await prisma.trapFrame.deleteMany();
   await prisma.deviceCommand.deleteMany();
   await prisma.heartbeat.deleteMany();
   await prisma.device.deleteMany();
+  await prisma.household.deleteMany();
   await prisma.area.deleteMany();
   await prisma.refreshToken.deleteMany();
   await prisma.user.deleteMany();
@@ -133,7 +218,7 @@ async function main() {
     'ADMIN' | 'AUTHORITY_ADMIN' | 'AUTHORITY_VIEWER',
     boolean,
   ][] = [
-    ['Admin Authority', 'admin@rha.gov.rw', 'ADMIN', true],
+    ['Admin Authority', 'admin@mosqai.rw', 'ADMIN', true],
     ['Dr. Jean Bosco', 'jean@rha.gov.rw', 'AUTHORITY_ADMIN', true],
     ['Aline Mukamana', 'aline@rha.gov.rw', 'AUTHORITY_VIEWER', true],
     ['Samuel Niyoncima', 'samuel@rha.gov.rw', 'AUTHORITY_ADMIN', true],
@@ -155,7 +240,7 @@ async function main() {
   const owner = await prisma.user.create({
     data: {
       name: 'Eric Habimana',
-      email: 'owner@example.com',
+      email: 'owner@mosqai.rw',
       role: 'OWNER',
       passwordHash,
     },
@@ -189,11 +274,13 @@ async function main() {
         lat: SITES[site].lat + jitter(i),
         lng: SITES[site].lng + jitter(i + 3),
         firmware: '0.1.0',
+        isDemo: true,
         // The owner account holds the first two devices (for the mobile app).
         ownerId: i < 2 ? owner.id : null,
         nickname: i < 2 ? `Device ${i + 1}` : null,
-        // MSQ-001 is the prototype ESP32-CAM; its frames arrive through the AI service import.
-        cameraId: i === 0 ? (process.env.SEED_CAMERA_ID ?? 'TRAP-PROTOTYPE-01') : null,
+        // MSQ-001 is the prototype ESP32-CAM. SEED_DEVICE_KEY lets it send pictures at once;
+        // otherwise issue a key with `pnpm device:key MSQ-001`.
+        credentialHash: i === 0 && process.env.SEED_DEVICE_KEY ? hashDeviceKey(process.env.SEED_DEVICE_KEY) : null,
         placement: i < 2 ? ['Living Room', 'Bedroom'][i] : null,
         // Unowned devices can be paired with code PAIR-<number>, e.g. PAIR-026.
         pairingCodeHash:
@@ -373,22 +460,8 @@ async function main() {
     ),
   });
 
-  const types = [
-    'MOSQUITO_ACTIVITY',
-    'RISK_ASSESSMENT',
-    'CAPTURE',
-    'SYSTEM_PERFORMANCE',
-  ] as const;
-  await prisma.report.createMany({
-    data: Array.from({ length: 24 }, (_, i) => ({
-      type: types[i % 4],
-      periodStart: new Date(yesterday - (i + 7) * DAY),
-      periodEnd: new Date(yesterday - i * DAY),
-      areas: [12, 8, 15, 1, 10, 9, 12, 4][i % 8],
-      status: 'COMPLETED' as const,
-      createdAt: new Date(yesterday - i * DAY + 8 * HOUR),
-    })),
-  });
+  // No seeded reports: every listed report is generated from the data and downloadable.
+  await seedDemoHealth([...areaIds.values()]);
 
   // AI-analysed captures for the owner's devices (images themselves arrive with storage in M2).
   const SPECIES = ['ANOPHELES', 'CULEX', 'AEDES', 'OTHER'] as const;

@@ -1,7 +1,9 @@
-import { Controller, Get, Module, Query } from '@nestjs/common';
+import { Controller, Get, Module, Query, Req } from '@nestjs/common';
+import type { Request } from 'express';
 import { z } from 'zod';
 import { AUTHORITY_ROLES, Roles } from '../auth/auth.decorators.js';
 import { ZodPipe } from '../common/zod.pipe.js';
+import { StorageService } from '../storage/storage.service.js';
 import { AnalyticsService } from './analytics.service.js';
 
 const daysQuery = (max: number, fallback: number) =>
@@ -13,7 +15,15 @@ const insightsQuery = daysQuery(90, 7);
 @Controller()
 @Roles(...AUTHORITY_ROLES)
 class AnalyticsController {
-  constructor(private readonly analytics: AnalyticsService) {}
+  constructor(
+    private readonly analytics: AnalyticsService,
+    private readonly storage: StorageService,
+  ) {}
+
+  @Get('analytics/live')
+  live(@Req() req: Request) {
+    return this.analytics.live(this.storage.baseUrl(req));
+  }
 
   @Get('areas')
   areas() {

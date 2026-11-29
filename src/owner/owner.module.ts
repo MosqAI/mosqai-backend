@@ -1,7 +1,6 @@
 // Endpoints for device owners (the mobile app): overview, species report,
 // captures with AI results, pairing and naming their devices.
 import {
-  Inject,
   BadRequestException,
   Body,
   Controller,
@@ -15,18 +14,18 @@ import {
   Patch,
   Post,
   Query,
+  Req,
 } from '@nestjs/common';
 import bcrypt from 'bcryptjs';
+import type { Request } from 'express';
 import { z } from 'zod';
-import { CurrentUser, type AuthUser } from '../auth/auth.decorators.js';
+import { AUTHORITY_ROLES, CurrentUser, type AuthUser } from '../auth/auth.decorators.js';
+import { addDays, dayStart, isoDay, kigaliDay } from '../common/kigali.js';
 import { ZodPipe } from '../common/zod.pipe.js';
-import { ENV, type Env } from '../config/env.js';
 import type { Species } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.module.js';
 import { publicDevice } from '../devices/devices.module.js';
-
-const DAY = 86_400_000;
-const isoDay = (d: Date) => d.toISOString().slice(0, 10);
+import { StorageService } from '../storage/storage.service.js';
 
 /** Public-health risk by genus: malaria (Anopheles) and dengue (Aedes) vectors are high. */
 export const SPECIES_RISK: Record<Species, 'HIGH' | 'MEDIUM' | 'UNKNOWN'> = {
@@ -58,15 +57,8 @@ const renameSchema = z.object({
 export class OwnerService {
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(ENV) private readonly env: Env,
+    private readonly storage: StorageService,
   ) {}
-
-  /** Public link for a stored photo, or null while the image has no reachable storage. */
-  private imageUrl(storageKey: string) {
-    const cloud = this.env.CLOUDINARY_CLOUD_NAME;
-    if (!cloud || !storageKey.startsWith('cloudinary:')) return null;
-    return `https://res.cloudinary.com/${cloud}/image/upload/${storageKey.slice('cloudinary:'.length)}`;
-  }
 
   private ownedDevices(user: AuthUser) {
     return this.prisma.device.findMany({
@@ -85,13 +77,24 @@ export class OwnerService {
     return device;
   }
 
+  /** Looking at captures: the device's owner, and authority staff (who never see who the owner is). */
+  private async assertCanView(user: AuthUser, deviceId: string) {
+    if (AUTHORITY_ROLES.includes(user.role)) {
+      const found = await this.prisma.device.findUnique({ where: { id: deviceId }, select: { id: true } });
+      if (!found) throw new NotFoundException('Device not found');
+      return;
+    }
+    await this.assertOwns(user, deviceId);
+  }
+
   /** Mobile dashboard: totals over `days` vs. the `days` before, plus a daily trend. */
   async overview(user: AuthUser, days: number) {
     const devices = await this.ownedDevices(user);
     const ids = devices.map((d) => d.id);
-    const end = new Date(isoDay(new Date()));
-    const start = new Date(end.getTime() - days * DAY);
-    const prevStart = new Date(start.getTime() - days * DAY);
+    // Kigali calendar days, today included: an owner sees tonight's catch tonight.
+    const end = addDays(kigaliDay(), 1);
+    const start = addDays(end, -days);
+    const prevStart = addDays(start, -days);
 
     const rollups = await this.prisma.captureDay.findMany({
       where: {
@@ -118,21 +121,21 @@ export class OwnerService {
       this.prisma.image.count({
         where: {
           deviceId: { in: ids },
-          capturedAt: { gte: start },
+          capturedAt: { gte: dayStart(start) },
           aiResults: { some: {} },
         },
       }),
       this.prisma.image.count({
         where: {
           deviceId: { in: ids },
-          capturedAt: { gte: prevStart, lt: start },
+          capturedAt: { gte: dayStart(prevStart), lt: dayStart(start) },
           aiResults: { some: {} },
         },
       }),
     ]);
 
     const trend = Array.from({ length: days }, (_, i) => {
-      const day = new Date(start.getTime() + i * DAY);
+      const day = addDays(start, i);
       const rows = rollups.filter((r) => isoDay(r.date) === isoDay(day));
       // A day with no reporting device is unknown, not zero.
       return {
@@ -164,12 +167,12 @@ export class OwnerService {
   /** Species breakdown for the owner's devices. */
   async report(user: AuthUser, days: number) {
     const ids = (await this.ownedDevices(user)).map((d) => d.id);
-    const end = new Date(isoDay(new Date()));
+    const end = addDays(kigaliDay(), 1);
     const rows = await this.prisma.captureDay.findMany({
       where: {
         deviceId: { in: ids },
         reported: true,
-        date: { gte: new Date(end.getTime() - days * DAY), lt: end },
+        date: { gte: addDays(end, -days), lt: end },
       },
     });
     const bySpecies: Record<Species, number> = {
@@ -178,16 +181,20 @@ export class OwnerService {
       AEDES: 0,
       OTHER: 0,
     };
+    let unidentified = 0;
     for (const r of rows) {
+      unidentified += r.unidentified;
       bySpecies.ANOPHELES += r.anopheles;
       bySpecies.CULEX += r.culex;
       bySpecies.AEDES += r.aedes;
       bySpecies.OTHER += r.other;
     }
-    const total = Object.values(bySpecies).reduce((a, b) => a + b, 0);
+    // Count-only models identify no species, but their captures are still captures.
+    const total = Object.values(bySpecies).reduce((a, b) => a + b, unidentified);
     return {
       days,
       total,
+      unidentified,
       species: (Object.keys(bySpecies) as Species[])
         .map((species) => ({
           species,
@@ -198,8 +205,8 @@ export class OwnerService {
     };
   }
 
-  async captures(user: AuthUser, deviceId: string) {
-    await this.assertOwns(user, deviceId);
+  async captures(user: AuthUser, deviceId: string, base: string) {
+    await this.assertCanView(user, deviceId);
     const images = await this.prisma.image.findMany({
       where: { deviceId },
       orderBy: { capturedAt: 'desc' },
@@ -224,13 +231,15 @@ export class OwnerService {
         risk: top ? SPECIES_RISK[top.species] : null,
         confidence: top?.confidence ?? null,
         detections: img.aiResults[0]?.detections.length ?? null,
-        // Count-only models report a total but no per-detection species
-        mosquitoes: img.aiResults[0] ? img.aiResults[0].detections.length || (img.aiResults[0].mosquitoCount ?? 0) : null,
+        // The count can exceed the detections: some mosquitoes have no identified species
+        mosquitoes: img.aiResults[0] ? (img.aiResults[0].mosquitoCount ?? img.aiResults[0].detections.length) : null,
+        needsReview: img.aiResults[0]?.needsReview ?? false,
+        imageUrl: this.storage.url(base, img),
       };
     });
   }
 
-  async capture(user: AuthUser, imageId: string) {
+  async capture(user: AuthUser, imageId: string, base: string) {
     const img = await this.prisma.image.findUnique({
       where: { id: imageId },
       include: {
@@ -243,7 +252,7 @@ export class OwnerService {
       },
     });
     if (!img) throw new NotFoundException('Capture not found');
-    await this.assertOwns(user, img.deviceId);
+    await this.assertCanView(user, img.deviceId);
     const result = img.aiResults[0];
     const detections = (result?.detections ?? []).sort(
       (a, b) => b.confidence - a.confidence,
@@ -252,7 +261,7 @@ export class OwnerService {
       id: img.id,
       capturedAt: img.capturedAt,
       device: publicDevice(img.device, user),
-      imageUrl: this.imageUrl(img.storageKey),
+      imageUrl: this.storage.url(base, img),
       analysis: result
         ? {
             modelVersion: result.modelVersion,
@@ -260,7 +269,8 @@ export class OwnerService {
             species: detections[0]?.species ?? null,
             risk: detections[0] ? SPECIES_RISK[detections[0].species] : null,
             confidence: detections[0]?.confidence ?? null,
-            mosquitoes: detections.length || (result.mosquitoCount ?? 0),
+            mosquitoes: result.mosquitoCount ?? detections.length,
+            needsReview: result.needsReview,
             detections: detections.map((d) => ({
               species: d.species,
               confidence: d.confidence,
@@ -316,7 +326,10 @@ export class OwnerService {
 
 @Controller()
 class OwnerController {
-  constructor(private readonly owner: OwnerService) {}
+  constructor(
+    private readonly owner: OwnerService,
+    private readonly storage: StorageService,
+  ) {}
 
   @Get('me/overview')
   overview(
@@ -335,13 +348,13 @@ class OwnerController {
   }
 
   @Get('devices/:id/captures')
-  captures(@CurrentUser() user: AuthUser, @Param('id') id: string) {
-    return this.owner.captures(user, id);
+  captures(@CurrentUser() user: AuthUser, @Param('id') id: string, @Req() req: Request) {
+    return this.owner.captures(user, id, this.storage.baseUrl(req));
   }
 
   @Get('captures/:id')
-  capture(@CurrentUser() user: AuthUser, @Param('id') id: string) {
-    return this.owner.capture(user, id);
+  capture(@CurrentUser() user: AuthUser, @Param('id') id: string, @Req() req: Request) {
+    return this.owner.capture(user, id, this.storage.baseUrl(req));
   }
 
   @Post('devices/claim')

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
   Inject,
   Injectable,
   UnauthorizedException,
@@ -14,6 +15,10 @@ import { PrismaService } from '../prisma/prisma.module.js';
 
 // Compared against when the email is unknown, so timing does not reveal which emails exist.
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10);
+
+/** Failed sign-ins allowed per account before a short pause. Kept in memory: one API instance. */
+const MAX_FAILURES = 20;
+const FAILURE_WINDOW_MS = 5 * 60_000;
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
@@ -32,6 +37,8 @@ export const publicUser = (u: User) => ({
 
 @Injectable()
 export class AuthService {
+  private readonly failures = new Map<string, { count: number; since: number }>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
@@ -74,12 +81,27 @@ export class AuthService {
   }
 
   async login(email: string, password: string) {
+    const key = sha256(email.toLowerCase());
+    const now = Date.now();
+    let failed = this.failures.get(key);
+    if (failed && now - failed.since > FAILURE_WINDOW_MS) {
+      this.failures.delete(key);
+      failed = undefined;
+    }
+    if (failed && failed.count >= MAX_FAILURES)
+      throw new HttpException('Too many attempts. Try again in a few minutes.', 429);
+    // Counted before the slow hash, so parallel guesses cannot slip past the limit.
+    if (this.failures.size > 10_000) this.failures.clear();
+    if (failed) failed.count++;
+    else this.failures.set(key, { count: 1, since: now });
+
     const user = await this.prisma.user.findUnique({
       where: { email: email.toLowerCase() },
     });
     const ok = await bcrypt.compare(password, user?.passwordHash ?? DUMMY_HASH);
     if (!user || !ok || !user.active)
       throw new UnauthorizedException('Invalid email or password');
+    this.failures.delete(key);
 
     await this.prisma.user.update({
       where: { id: user.id },

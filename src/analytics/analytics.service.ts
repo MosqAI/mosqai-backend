@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { addDays, dayStart, kigaliDay } from '../common/kigali.js';
 import { PrismaService } from '../prisma/prisma.module.js';
+import { StorageService } from '../storage/storage.service.js';
 import type { Area, AreaDay, Species } from './contract.js';
 import { computeAreaStats, generateInsights } from './insights.js';
 
@@ -14,7 +16,71 @@ const zeroSpecies = (): Record<Species, number> => ({
 
 @Injectable()
 export class AnalyticsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
+
+  /**
+   * What every device has reported today, and the newest captures across the
+   * whole fleet. Device and area only: owner identities are never included.
+   */
+  async live(base: string) {
+    const today = kigaliDay();
+    const [rows, devices, images] = await Promise.all([
+      this.prisma.captureDay.findMany({ where: { date: today, reported: true } }),
+      this.prisma.device.findMany({ where: { type: { not: 'WEATHER_SENSOR' } }, select: { status: true } }),
+      this.prisma.image.findMany({
+        where: { capturedAt: { lte: new Date() }, aiResults: { some: {} } },
+        orderBy: { capturedAt: 'desc' },
+        take: 12,
+        include: {
+          device: { select: { id: true, isDemo: true, area: { select: { name: true, site: true } } } },
+          aiResults: { orderBy: { createdAt: 'desc' }, take: 1, include: { detections: true } },
+        },
+      }),
+    ]);
+    const bySpecies = zeroSpecies();
+    let unidentified = 0;
+    for (const r of rows) {
+      bySpecies.ANOPHELES += r.anopheles;
+      bySpecies.CULEX += r.culex;
+      bySpecies.AEDES += r.aedes;
+      bySpecies.OTHER += r.other;
+      unidentified += r.unidentified;
+    }
+    const total = Object.values(bySpecies).reduce((a, b) => a + b, unidentified);
+    return {
+      date: isoDay(today),
+      since: dayStart(today),
+      // With no device reporting, today's count is unknown, not zero.
+      captures: rows.length ? total : null,
+      bySpecies,
+      unidentified,
+      devices: {
+        total: devices.length,
+        online: devices.filter((d) => d.status !== 'OFFLINE').length,
+        reportingToday: rows.length,
+      },
+      recent: images.map((img) => {
+        const result = img.aiResults[0];
+        const species = zeroSpecies();
+        for (const d of result.detections) species[d.species]++;
+        return {
+          id: img.id,
+          deviceId: img.device.id,
+          area: img.device.area.site,
+          areaName: img.device.area.name,
+          isDemo: img.device.isDemo,
+          capturedAt: img.capturedAt,
+          mosquitoes: result.mosquitoCount ?? result.detections.length,
+          bySpecies: species,
+          needsReview: result.needsReview,
+          imageUrl: this.storage.url(base, img),
+        };
+      }),
+    };
+  }
 
   /**
    * Newest complete rolled-up day: yesterday at the latest (today is still
@@ -24,7 +90,7 @@ export class AnalyticsService {
     const latest = await this.prisma.captureDay.aggregate({
       _max: { date: true },
     });
-    const yesterday = new Date(isoDay(new Date(Date.now() - DAY)));
+    const yesterday = addDays(kigaliDay(), -1);
     const max = latest._max.date;
     return max && max < yesterday ? max : yesterday;
   }

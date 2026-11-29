@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import { ENV, type Env } from '../config/env.js';
+import type { ControlMode, DeviceEventKind, Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.module.js';
 import { MqttService } from '../mqtt/mqtt.service.js';
 
@@ -47,8 +48,9 @@ export type RecordedCapture = {
   storageKey: string;
   model: string;
   detections?: z.infer<typeof captureSchema>['detections'];
+  /** All mosquitoes in this capture, when more were counted than could be identified. */
   mosquitoCount?: number;
-  aiLogId?: bigint;
+  needsReview?: boolean;
 };
 
 const SPECIES_COLUMN = {
@@ -91,6 +93,18 @@ export function confirmedStateColumns(
     ...(s.co2 !== undefined && { co2On: s.co2 }),
     ...(s.camera !== undefined && { cameraStatus: s.camera }),
   };
+}
+
+/** History rows for what a newly confirmed state changed. */
+export function stateChanges(
+  before: { id: string; powerOn: boolean | null; mode: ControlMode | null },
+  next: ReturnType<typeof confirmedStateColumns>,
+) {
+  const out: { deviceId: string; kind: DeviceEventKind; value: string }[] = [];
+  if (typeof next.powerOn === 'boolean' && next.powerOn !== before.powerOn)
+    out.push({ deviceId: before.id, kind: 'POWER', value: next.powerOn ? 'ON' : 'OFF' });
+  if (next.mode && next.mode !== before.mode) out.push({ deviceId: before.id, kind: 'MODE', value: next.mode });
+  return out;
 }
 
 @Injectable()
@@ -185,59 +199,63 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  /**
-   * Stores one analysed image and adds it to the device's daily rollup.
-   * Count-only models (the AI service today) pass mosquitoCount and no detections;
-   * those go to the unidentified column: counted in totals, never shown as a species.
-   */
+  /** Stores one analysed image and adds it to the device's daily rollup. */
   async recordCapture(deviceId: string, capture: RecordedCapture) {
+    return this.prisma.$transaction((tx) => this.writeCapture(tx, deviceId, capture));
+  }
+
+  /**
+   * The same, inside the caller's transaction. Mosquitoes without an identified
+   * species go to the unidentified column: counted in totals, never shown as a species.
+   * Returns the new image id.
+   */
+  async writeCapture(tx: Prisma.TransactionClient, deviceId: string, capture: RecordedCapture) {
     const { capturedAt, detections = [], mosquitoCount } = capture;
     const { date, hour } = kigaliDayHour(capturedAt);
     const counts = { anopheles: 0, culex: 0, aedes: 0, other: 0, unidentified: 0 };
     for (const d of detections) counts[SPECIES_COLUMN[d.species]]++;
-    const total = detections.length || (mosquitoCount ?? 0);
-    if (!detections.length) counts.unidentified = total;
+    const total = Math.max(detections.length, mosquitoCount ?? 0);
+    counts.unidentified = total - detections.length;
     const hourly = Array<number>(24).fill(0);
     hourly[hour] = total;
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.image.create({
-        data: {
-          deviceId,
-          capturedAt,
-          storageKey: capture.storageKey,
-          aiLogId: capture.aiLogId,
-          aiResults: {
-            create: {
-              modelVersion: capture.model,
-              mosquitoCount: mosquitoCount ?? null,
-              detections: {
-                create: detections.map((d) => ({ species: d.species, confidence: d.confidence, bbox: d.bbox ?? [] })),
-              },
+    const image = await tx.image.create({
+      data: {
+        deviceId,
+        capturedAt,
+        storageKey: capture.storageKey,
+        aiResults: {
+          create: {
+            modelVersion: capture.model,
+            mosquitoCount: mosquitoCount ?? null,
+            needsReview: capture.needsReview ?? false,
+            detections: {
+              create: detections.map((d) => ({ species: d.species, confidence: d.confidence, bbox: d.bbox ?? [] })),
             },
           },
         },
-      });
-      const day = await tx.captureDay.findUnique({ where: { deviceId_date: { deviceId, date } } });
-      if (!day) {
-        await tx.captureDay.create({ data: { deviceId, date, reported: true, ...counts, hourly } });
-      } else {
-        const merged = day.hourly.length === 24 ? [...day.hourly] : Array<number>(24).fill(0);
-        merged[hour] += total;
-        await tx.captureDay.update({
-          where: { deviceId_date: { deviceId, date } },
-          data: {
-            reported: true,
-            anopheles: { increment: counts.anopheles },
-            culex: { increment: counts.culex },
-            aedes: { increment: counts.aedes },
-            other: { increment: counts.other },
-            unidentified: { increment: counts.unidentified },
-            hourly: merged,
-          },
-        });
-      }
+      },
     });
+    const day = await tx.captureDay.findUnique({ where: { deviceId_date: { deviceId, date } } });
+    if (!day) {
+      await tx.captureDay.create({ data: { deviceId, date, reported: true, ...counts, hourly } });
+    } else {
+      const merged = day.hourly.length === 24 ? [...day.hourly] : Array<number>(24).fill(0);
+      merged[hour] += total;
+      await tx.captureDay.update({
+        where: { deviceId_date: { deviceId, date } },
+        data: {
+          reported: true,
+          anopheles: { increment: counts.anopheles },
+          culex: { increment: counts.culex },
+          aedes: { increment: counts.aedes },
+          other: { increment: counts.other },
+          unidentified: { increment: counts.unidentified },
+          hourly: merged,
+        },
+      });
+    }
+    return image.id;
   }
 
   async onStatus(deviceId: string, payload: unknown) {
@@ -251,13 +269,15 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
 
   async onState(deviceId: string, payload: unknown) {
     const state = stateSchema.parse(payload);
-    await this.prisma.device.updateMany({
+    const before = await this.prisma.device.findUnique({ where: { id: deviceId } });
+    if (!before) return;
+    const next = confirmedStateColumns(state);
+    await this.prisma.device.update({
       where: { id: deviceId },
-      data: {
-        ...confirmedStateColumns(state),
-        stateUpdatedAt: new Date(state.ts),
-      },
+      data: { ...next, stateUpdatedAt: new Date(state.ts) },
     });
+    const changes = stateChanges(before, next);
+    if (changes.length) await this.prisma.deviceEvent.createMany({ data: changes });
   }
 
   /** Marks devices whose last heartbeat is older than the timeout as OFFLINE. Returns their ids. */
@@ -266,7 +286,8 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
       now.getTime() - this.env.DEVICE_HEARTBEAT_TIMEOUT_S * 1000,
     );
     const stale = await this.prisma.device.findMany({
-      where: { status: { not: 'OFFLINE' }, lastSeenAt: { lt: cutoff }, cameraId: null },
+      // Camera traps send pictures about hourly and have their own, longer timeout.
+      where: { status: { not: 'OFFLINE' }, lastSeenAt: { lt: cutoff }, lastFrameAt: null },
       select: { id: true },
     });
     // A heartbeat may be received but still queued for the database: trust receive time too.
@@ -290,6 +311,9 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
         where: { id: { in: devices.map((d) => d.id) } },
         data: { status: 'OFFLINE', batteryPct: null },
       }),
+      this.prisma.deviceEvent.createMany({
+        data: devices.map((d) => ({ deviceId: d.id, kind: 'CONNECTIVITY' as const, value: 'OFFLINE' })),
+      }),
       this.prisma.alert.createMany({
         data: devices.map((d) => ({
           kind: 'DEVICE_OFFLINE' as const,
@@ -305,18 +329,19 @@ export class TelemetryService implements OnModuleInit, OnModuleDestroy {
     this.log.log(`Marked offline: ${devices.map((d) => d.id).join(', ')}`);
   }
 
-  async raiseBackOnline(deviceId: string) {
+  async raiseBackOnline(deviceId: string, message = 'Telemetry heartbeat resumed') {
     const device = await this.prisma.device.findUniqueOrThrow({
       where: { id: deviceId },
       include: { area: true },
     });
+    await this.prisma.deviceEvent.create({ data: { deviceId, kind: 'CONNECTIVITY', value: 'ONLINE' } });
     await this.prisma.alert.create({
       data: {
         kind: 'DEVICE_ONLINE',
         severity: 'INFO',
         title: 'Device back online',
         location: `Device #${deviceId} (${device.area.site})`,
-        message: 'Telemetry heartbeat resumed',
+        message,
         deviceId,
         areaId: device.areaId,
       },

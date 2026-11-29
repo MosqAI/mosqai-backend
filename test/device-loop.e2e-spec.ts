@@ -615,7 +615,9 @@ describe('device loop (e2e)', () => {
         .expect(200);
       expect(res.body.activeDevices.total).toBe(1);
       expect(res.body.trend).toHaveLength(3);
-      for (const day of res.body.trend) expect(day.captures).toBeNull();
+      // Today is included, with what the telemetry tests above published
+      for (const day of res.body.trend.slice(0, -1)) expect(day.captures).toBeNull();
+      expect(res.body.trend.at(-1).captures).toBeGreaterThan(0);
     });
   });
 

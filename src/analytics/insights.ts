@@ -197,14 +197,14 @@ export function generateInsights(
       insights.push({
         id: `vector-${s.area}`,
         level: 'critical',
-        title: `Malaria vectors dominate in ${s.area}`,
+        title: `High Anopheles share in ${s.area}`,
         detail: `Anopheles make up ${pct(s.anophelesShare)} of AI-confirmed captures${
           s.prevAnophelesShare !== null
             ? ` (was ${pct(s.prevAnophelesShare)})`
             : ''
         }.`,
         recommendation:
-          `Malaria mosquitoes bite at night. Ask households in ${s.area} to keep their traps switched on from 18:00 to 06:00 every day.`,
+          `Anopheles are most active at night. Ask households in ${s.area} to keep their traps switched on from 18:00 to 06:00 every day.`,
         area: s.area,
       });
     }
@@ -252,7 +252,7 @@ export function generateInsights(
   insights.push({
     id: 'peak-window',
     level: 'info',
-    title: `Peak biting window ${hh(peak.start)}–${hh(peak.end)}`,
+    title: `Peak capture window ${hh(peak.start)}–${hh(peak.end)}`,
     detail: `${pct(peak.share)} of captures happen in these hours across all monitored areas.`,
     recommendation:
       `Tell owners to have their traps on before ${hh(peak.start)}. The simplest way is a schedule that switches on at ${hh(peak.start)} and off at ${hh(peak.end)}.`,

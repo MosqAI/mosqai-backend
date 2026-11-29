@@ -43,6 +43,9 @@ model User {
   refreshTokens RefreshToken[]
   commands      DeviceCommand[]
   auditEntries  AuditLog[]
+  household     Household?
+  /// Everything in the mobile notification list up to here has been read.
+  notificationsReadAt DateTime?
 
   @@map("users")
 }
@@ -80,8 +83,9 @@ model Area {
   lng      Float
   risk     RiskLevel @default(LOW)
 
-  devices Device[]
-  alerts  Alert[]
+  devices    Device[]
+  alerts     Alert[]
+  households Household[]
 
   @@map("areas")
 }
@@ -138,7 +142,7 @@ model Device {
    */
   pairingCodeHash   String?
   /**
-   * Per-device MQTT credential (hash only).
+   * Per-device secret (hash only): the key a camera trap sends with each picture.
    */
   credentialHash    String?
   /**
@@ -159,13 +163,19 @@ model Device {
   co2LevelPct    Int?
   cameraStatus   String?
   stateUpdatedAt DateTime?
+  /// Seeded demonstration device: every screen showing its data labels it as demo.
+  isDemo         Boolean   @default(false)
+  /// Set once the device sends camera pictures over HTTP; decides when it counts as offline.
+  lastFrameAt    DateTime?
 
+  events      DeviceEvent[]
   heartbeats  Heartbeat[]
   commands    DeviceCommand[]
   schedules   DeviceSchedule[]
   images      Image[]
   captureDays CaptureDay[]
   alerts      Alert[]
+  frames      TrapFrame[]
 
   @@index([areaId])
   @@index([ownerId])
@@ -270,9 +280,7 @@ model Image {
    * Object-storage key of the original image, which is never modified.
    */
   storageKey String
-  /**
-   * Row id in the AI service's trap_analytics_log, so each AI result is imported once.
-   */
+  /// Legacy: row id from the earlier AI service's log. No longer written.
   aiLogId    BigInt?  @unique
   createdAt  DateTime @default(now())
 
@@ -288,9 +296,11 @@ model AiResult {
   image        Image    @relation(fields: [imageId], references: [id], onDelete: Cascade)
   modelVersion String
   /**
-   * Mosquitoes counted by a count-only model, which reports no per-detection species.
+   * Mosquitoes counted. May exceed the number of detections: the rest have no identified species.
    */
   mosquitoCount Int?
+  /// The AI flagged this result for a person to check.
+  needsReview   Boolean  @default(false)
   createdAt    DateTime @default(now())
 
   detections AiDetection[]
@@ -312,6 +322,29 @@ model AiDetection {
 
   @@index([aiResultId])
   @@map("ai_detections")
+}
+
+/// One row per picture a camera trap sent, or per chamber reset. Counting new
+/// mosquitoes depends on the rows before it.
+model TrapFrame {
+  id         BigInt   @id @default(autoincrement())
+  deviceId   String
+  device     Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  receivedAt DateTime @default(now())
+  /// true = the trap was emptied; counting restarts from zero.
+  reset      Boolean  @default(false)
+  /// Mosquitoes visible in this picture.
+  detected   Int
+  newCount   Int      @default(0)
+  /// Mosquitoes counted since the last reset.
+  total      Int
+  /// The same total split by species, e.g. {"ANOPHELES": 2, "UNIDENTIFIED": 1}.
+  counted    Json     @default("{}")
+  /// The stored capture, when this picture added new mosquitoes.
+  imageId    String?
+
+  @@index([deviceId, id])
+  @@map("trap_frames")
 }
 
 /// Daily rollup per device, written by the analytics aggregation job.
@@ -374,6 +407,8 @@ model Alert {
 }
 
 enum ReportType {
+  PUBLIC_HEALTH
+  DISEASE_REPORTING
   MOSQUITO_ACTIVITY
   RISK_ASSESSMENT
   CAPTURE
@@ -394,6 +429,10 @@ model Report {
   areas       Int
   status      ReportStatus @default(PROCESSING)
   createdAt   DateTime     @default(now())
+  /// WEEKLY, MONTHLY or YEARLY.
+  cadence     String?
+  /// The aggregated, small-number-suppressed snapshot that the page and export show.
+  data        Json?
 
   @@map("reports")
 }
@@ -409,4 +448,229 @@ model AuditLog {
 
   @@index([createdAt])
   @@map("audit_log")
+}
+
+// ---- Device operating history -----------------------------------------------
+
+enum DeviceEventKind {
+  POWER
+  MODE
+  CONNECTIVITY
+  SCHEDULE
+}
+
+/// Only changes the device confirmed, or that the backend observed (connectivity).
+model DeviceEvent {
+  id       BigInt          @id @default(autoincrement())
+  deviceId String
+  device   Device          @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  kind     DeviceEventKind
+  /// ON, OFF, MANUAL, AUTOMATIC, ONLINE, OFFLINE or SYNCED.
+  value    String
+  at       DateTime        @default(now())
+
+  @@index([deviceId, at])
+  @@map("device_events")
+}
+
+// ---- Household health reporting ---------------------------------------------
+// Kept apart from device observations: no table below references a device, so
+// a health report can never be joined to a trap's exact position by an API.
+
+enum DataSource {
+  SELF_REPORTED
+  DEMO
+}
+
+enum DiseaseStatus {
+  DRAFT
+  ACTIVE
+  RETIRED
+}
+
+enum DiseaseSupport {
+  FULL
+  AWARENESS
+}
+
+/// Diseases are rows, not code: adding one needs no migration.
+model Disease {
+  code            String         @id
+  name            String
+  /// Analytics grouping, e.g. "Parasitic" or "Viral".
+  category        String
+  status          DiseaseStatus  @default(DRAFT)
+  support         DiseaseSupport @default(AWARENESS)
+  sortOrder       Int            @default(100)
+  /// Genera in which some species can transmit it. Never read as "this capture carries it".
+  vectors         Species[]
+  vectorNote      String
+  /// { summary, symptoms[], urgentSigns[], prevention[], care }
+  content         Json
+  testTypes       String[]
+  /// Reporting categories offered: SYMPTOMS, PROVIDER, TEST.
+  reportBases     String[]
+  checkInQuestion String
+  /// Days after a report on which follow-up is due.
+  followUpDays    Int[]
+  /// Follow-up questions asked, from: CARE, TEST, PROGRESS.
+  followUpSteps   String[]
+  sourceTitle     String
+  sourceUrl       String
+  /// null until a named health professional has validated the content.
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  updatedAt       DateTime       @updatedAt
+
+  reports HealthReport[]
+
+  @@map("diseases")
+}
+
+model Household {
+  id             String     @id @default(uuid())
+  /// Random pseudonym shown to authorised staff instead of any identity.
+  code           String     @unique
+  /// null only for demo households, which have no accounts.
+  userId         String?    @unique
+  user           User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  areaId         String
+  area           Area       @relation(fields: [areaId], references: [id])
+  size           Int
+  source         DataSource @default(SELF_REPORTED)
+  /// The household exists only while storage consent stands; withdrawing it deletes the row.
+  storeConsentAt DateTime
+  /// null = kept for the household only and excluded from everything authorities see.
+  shareConsentAt DateTime?
+  createdAt      DateTime   @default(now())
+
+  consents ConsentEvent[]
+  reports  HealthReport[]
+  checkIns HealthCheckIn[]
+
+  @@index([areaId])
+  @@map("households")
+}
+
+model ConsentEvent {
+  id          BigInt    @id @default(autoincrement())
+  householdId String
+  household   Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  purpose     String
+  granted     Boolean
+  version     String
+  at          DateTime  @default(now())
+
+  @@index([householdId])
+  @@map("consent_events")
+}
+
+enum CaseClassification {
+  SUSPECTED
+  TEST_CONFIRMED
+  UNVERIFIED
+  TESTED_NEGATIVE
+}
+
+enum ReportBasis {
+  SYMPTOMS
+  PROVIDER
+  TEST
+}
+
+enum TestStatus {
+  NOT_TESTED
+  AWAITING
+  POSITIVE
+  NEGATIVE
+  UNKNOWN
+}
+
+enum CaseProgress {
+  OPEN
+  IMPROVING
+  RECOVERED
+  CLOSED
+}
+
+/// Deliberately has no names and no free text.
+model HealthReport {
+  id             String             @id @default(uuid())
+  householdId    String
+  household      Household          @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  diseaseCode    String
+  disease        Disease            @relation(fields: [diseaseCode], references: [code])
+  people         Int
+  basis          ReportBasis
+  symptoms       String[]
+  onsetDate      DateTime?          @db.Date
+  visitedCare    Boolean?
+  testStatus     TestStatus         @default(NOT_TESTED)
+  testType       String?
+  testDate       DateTime?          @db.Date
+  /// Derived by the backend (health/rules.ts), never accepted from a client.
+  classification CaseClassification
+  progress       CaseProgress       @default(OPEN)
+  followUpDueAt  DateTime?
+  source         DataSource         @default(SELF_REPORTED)
+  reportedAt     DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  updates HealthReportUpdate[]
+
+  @@index([householdId])
+  @@index([reportedAt, diseaseCode])
+  @@map("health_reports")
+}
+
+model HealthReportUpdate {
+  id       BigInt       @id @default(autoincrement())
+  reportId String
+  report   HealthReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  /// Provenance: APP or COMPANION.
+  via      String
+  changes  Json
+  at       DateTime     @default(now())
+
+  @@index([reportId])
+  @@map("health_report_updates")
+}
+
+model HealthCheckIn {
+  id          String    @id @default(uuid())
+  householdId String
+  household   Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  anyoneIll   Boolean
+  /// Disease codes answered "yes".
+  concerns    String[]
+  createdAt   DateTime  @default(now())
+
+  @@index([householdId, createdAt])
+  @@map("health_check_ins")
+}
+
+// ---- Care Connect -----------------------------------------------------------
+
+/// Shown to households only after an admin records where the details were verified.
+model Facility {
+  id                 String    @id @default(uuid())
+  name               String
+  kind               String
+  district           String
+  address            String
+  lat                Float
+  lng                Float
+  phone              String?
+  services           String[]
+  active             Boolean   @default(true)
+  verificationSource String?
+  verifiedAt         DateTime?
+  verifiedById       String?
+  /// For future authorised partner integrations.
+  partnerSystem      String?
+  partnerRef         String?
+  createdAt          DateTime  @default(now())
+
+  @@unique([partnerSystem, partnerRef])
+  @@map("facilities")
 }
